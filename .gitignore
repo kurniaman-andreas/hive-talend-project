@@ -1,0 +1,11 @@
+# Local environment secrets
+.env
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Optional logs
+*.log

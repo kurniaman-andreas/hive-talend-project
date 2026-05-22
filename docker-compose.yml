@@ -1,0 +1,192 @@
+name: hive-local
+
+services:
+  postgres:
+    image: postgres:${POSTGRES_VERSION}
+    container_name: hive-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${HIVE_METASTORE_DB}
+      POSTGRES_USER: ${HIVE_METASTORE_USER}
+      POSTGRES_PASSWORD: ${HIVE_METASTORE_PASSWORD}
+    ports:
+      - "${POSTGRES_PORT}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${HIVE_METASTORE_USER} -d ${HIVE_METASTORE_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      - hive-dev-net
+
+  namenode:
+    image: apache/hadoop:${HADOOP_VERSION}
+    container_name: hadoop-namenode
+    hostname: namenode
+    restart: unless-stopped
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    command: >
+      bash -c "
+        if [ ! -d /opt/hadoop/data/name/current ]; then
+          hdfs namenode -format -force -nonInteractive;
+        fi;
+        hdfs namenode
+      "
+    ports:
+      - "${NAMENODE_UI_PORT}:9870"
+    volumes:
+      - namenode-data:/opt/hadoop/data/name
+      - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./config/hadoop/mapred-site.xml:/opt/hadoop/etc/hadoop/mapred-site.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': > /dev/tcp/localhost/9870'"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
+    networks:
+      - hive-dev-net
+
+  datanode:
+    image: apache/hadoop:${HADOOP_VERSION}
+    container_name: hadoop-datanode
+    hostname: datanode
+    restart: unless-stopped
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    command: ["hdfs", "datanode"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+    volumes:
+      - datanode-data:/opt/hadoop/data/data
+      - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./config/hadoop/mapred-site.xml:/opt/hadoop/etc/hadoop/mapred-site.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': > /dev/tcp/localhost/9864'"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
+    networks:
+      - hive-dev-net
+
+  hdfs-init:
+    image: apache/hadoop:${HADOOP_VERSION}
+    container_name: hadoop-hdfs-init
+    hostname: hdfs-init
+    restart: "no"
+    environment:
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    command: >
+      bash -c "
+        until hdfs dfs -ls / >/dev/null 2>&1; do
+          echo 'Waiting for HDFS...';
+          sleep 3;
+        done;
+        hdfs dfs -mkdir -p /tmp/hive /user/hive/warehouse;
+        hdfs dfs -chmod -R 1777 /tmp/hive;
+        hdfs dfs -chmod -R 777 /user/hive/warehouse;
+        hdfs dfs -ls /
+      "
+    depends_on:
+      namenode:
+        condition: service_healthy
+      datanode:
+        condition: service_healthy
+    volumes:
+      - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./config/hadoop/mapred-site.xml:/opt/hadoop/etc/hadoop/mapred-site.xml:ro
+    networks:
+      - hive-dev-net
+
+  hive-metastore:
+    image: apache/hive:${HIVE_VERSION}
+    container_name: hive-metastore
+    hostname: hive-metastore
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: metastore
+      DB_DRIVER: postgres
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      SERVICE_OPTS: >-
+        -Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver
+        -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/${HIVE_METASTORE_DB}
+        -Djavax.jdo.option.ConnectionUserName=${HIVE_METASTORE_USER}
+        -Djavax.jdo.option.ConnectionPassword=${HIVE_METASTORE_PASSWORD}
+        -Dhive.metastore.warehouse.dir=hdfs://namenode:8020/user/hive/warehouse
+    depends_on:
+      postgres:
+        condition: service_healthy
+      hdfs-init:
+        condition: service_completed_successfully
+    volumes:
+      - hive-warehouse:/opt/hive/data/warehouse
+      - ./config/hive/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./config/hadoop/mapred-site.xml:/opt/hadoop/etc/hadoop/mapred-site.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': > /dev/tcp/localhost/9083'"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 45s
+    networks:
+      - hive-dev-net
+
+  hiveserver2:
+    image: apache/hive:${HIVE_VERSION}
+    container_name: hive-server2
+    hostname: hiveserver2
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: hiveserver2
+      IS_RESUME: "true"
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      SERVICE_OPTS: >-
+        -Dhive.metastore.uris=thrift://hive-metastore:9083
+        -Dhive.server2.thrift.bind.host=0.0.0.0
+        -Dhive.server2.thrift.port=10000
+        -Dhive.server2.authentication=NONE
+        -Dhive.server2.enable.doAs=false
+        -Dhive.metastore.warehouse.dir=hdfs://namenode:8020/user/hive/warehouse
+    ports:
+      - "${HIVE_SERVER2_PORT}:10000"
+    depends_on:
+      hive-metastore:
+        condition: service_healthy
+      hdfs-init:
+        condition: service_completed_successfully
+    volumes:
+      - hive-warehouse:/opt/hive/data/warehouse
+      - ./config/hive/hive-site.xml:/opt/hive/conf/hive-site.xml:ro
+      - ./config/hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./config/hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./config/hadoop/mapred-site.xml:/opt/hadoop/etc/hadoop/mapred-site.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': > /dev/tcp/localhost/10000'"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 60s
+    networks:
+      - hive-dev-net
+
+networks:
+  hive-dev-net:
+    name: hive-dev-net
+    driver: bridge
+
+volumes:
+  postgres-data:
+  namenode-data:
+  datanode-data:
+  hive-warehouse:
